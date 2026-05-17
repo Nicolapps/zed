@@ -7,11 +7,42 @@ use project::{Location, TaskContexts, TaskSourceKind, Worktree};
 use task::{RevealTarget, TaskContext, TaskId, TaskTemplate, TaskVariables, VariableName};
 use workspace::Workspace;
 
+pub mod input_prompt;
 mod modal;
 
+pub use input_prompt::{prompt_pick, prompt_text_input};
 pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TasksModal};
 
 pub fn init(cx: &mut App) {
+    workspace::set_vscode_input_prompt_handler(|input, workspace, cx| match input {
+        task::VsCodeInputDefinition::PromptString {
+            id,
+            description,
+            default,
+            password,
+        } => prompt_text_input(
+            format!("Input: {id}").into(),
+            description.unwrap_or_else(|| id.clone()).into(),
+            default,
+            password,
+            workspace,
+            cx,
+        ),
+        task::VsCodeInputDefinition::PickString {
+            id,
+            description,
+            default,
+            options,
+        } => prompt_pick(
+            format!("Input: {id}").into(),
+            description.unwrap_or_else(|| id.clone()).into(),
+            default,
+            options,
+            workspace,
+            cx,
+        ),
+    });
+
     cx.observe_new(
         |workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>| {
             workspace
@@ -61,6 +92,37 @@ pub fn init(cx: &mut App) {
                                     .ok()
                             })
                             .detach()
+                        } else if !last_scheduled_task.original_task().inputs.is_empty() {
+                            let mut original_task = last_scheduled_task.original_task().clone();
+                            if let Some(allow_concurrent_runs) = action.allow_concurrent_runs {
+                                original_task.allow_concurrent_runs = allow_concurrent_runs;
+                            }
+                            if let Some(use_new_terminal) = action.use_new_terminal {
+                                original_task.use_new_terminal = use_new_terminal;
+                            }
+                            let mut task_context = TaskContext {
+                                cwd: last_scheduled_task.resolved.cwd.clone(),
+                                ..TaskContext::default()
+                            };
+                            for variable_name in last_scheduled_task.substituted_variables() {
+                                if let Some(value) = last_scheduled_task
+                                    .resolved
+                                    .env
+                                    .get(&variable_name.to_string())
+                                {
+                                    task_context
+                                        .task_variables
+                                        .insert(variable_name.clone(), value.clone());
+                                }
+                            }
+                            workspace.schedule_task(
+                                task_source_kind,
+                                &original_task,
+                                &task_context,
+                                false,
+                                window,
+                                cx,
+                            );
                         } else {
                             let resolved = &mut last_scheduled_task.resolved;
 

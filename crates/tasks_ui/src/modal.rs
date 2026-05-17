@@ -412,13 +412,29 @@ impl PickerDelegate for TasksModalDelegate {
 
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.schedule_resolved_task(
-                    task_source_kind,
-                    task,
-                    omit_history_entry,
-                    window,
-                    cx,
-                );
+                if !task.original_task().inputs.is_empty() {
+                    let default_context = TaskContext::default();
+                    let active_context = self
+                        .task_contexts
+                        .active_context()
+                        .unwrap_or(&default_context);
+                    workspace.schedule_task(
+                        task_source_kind,
+                        task.original_task(),
+                        active_context,
+                        omit_history_entry,
+                        window,
+                        cx,
+                    );
+                } else {
+                    workspace.schedule_resolved_task(
+                        task_source_kind,
+                        task,
+                        omit_history_entry,
+                        window,
+                        cx,
+                    );
+                }
             })
             .ok();
 

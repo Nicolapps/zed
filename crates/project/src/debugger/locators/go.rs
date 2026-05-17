@@ -187,6 +187,7 @@ impl DapLocator for GoLocator {
                     build: None,
                     config,
                     tcp_connection: None,
+                    inputs: Vec::new(),
                 })
             }
             "run" => {
@@ -231,6 +232,7 @@ impl DapLocator for GoLocator {
                     build: None,
                     config,
                     tcp_connection: None,
+                    inputs: Vec::new(),
                 })
             }
             _ => None,

@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use util::{debug_panic, schemars::add_new_subschema};
 
-use crate::{TaskTemplate, adapter_schema::AdapterSchemas};
+use crate::{TaskTemplate, VsCodeInputDefinition, adapter_schema::AdapterSchemas};
 
 /// Represents the host information of the debug adapter
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, Clone, Debug)]
@@ -279,6 +279,9 @@ pub struct DebugScenario {
     /// that is already running or is started by another process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_connection: Option<TcpArgumentsTemplate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub inputs: Vec<VsCodeInputDefinition>,
 }
 
 /// A group of Debug Tasks defined in a JSON file.
@@ -408,7 +411,7 @@ impl DebugTaskFile {
 
 #[cfg(test)]
 mod tests {
-    use crate::DebugScenario;
+    use crate::{DebugScenario, VsCodeInputDefinition};
     use serde_json::json;
 
     #[test]
@@ -530,5 +533,26 @@ mod tests {
             }
             _ => panic!("Expected Template variant"),
         }
+    }
+
+    #[test]
+    fn test_debug_scenario_serde_roundtrip_with_inputs() {
+        let scenario = DebugScenario {
+            adapter: "JavaScript".into(),
+            label: "Run".into(),
+            build: None,
+            config: json!({ "request": "launch", "program": "${input:script}" }),
+            tcp_connection: None,
+            inputs: vec![VsCodeInputDefinition::PromptString {
+                id: "script".to_string(),
+                description: Some("Script".to_string()),
+                default: Some("index.js".to_string()),
+                password: false,
+            }],
+        };
+
+        let serialized = serde_json::to_string(&scenario).unwrap();
+        let deserialized: DebugScenario = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, scenario);
     }
 }

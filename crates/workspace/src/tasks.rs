@@ -1,4 +1,8 @@
-use std::process::ExitStatus;
+use std::{
+    borrow::Cow,
+    process::ExitStatus,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::Result;
 use collections::HashSet;
@@ -8,12 +12,63 @@ use project::{TaskSourceKind, WorktreeId};
 use remote::ConnectionState;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
-    TaskHook, TaskTemplate, TaskVariables, VariableName,
+    TaskHook, TaskTemplate, TaskVariables, VariableName, VsCodeInputDefinition,
 };
 use ui::Window;
 use util::TryFutureExt;
 
 use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId};
+
+type VsCodeInputPromptHandler = dyn Fn(
+        VsCodeInputDefinition,
+        WeakEntity<Workspace>,
+        &mut AsyncWindowContext,
+    ) -> Task<Option<String>>
+    + Send
+    + Sync;
+
+pub fn set_vscode_input_prompt_handler(
+    handler: impl Fn(
+        VsCodeInputDefinition,
+        WeakEntity<Workspace>,
+        &mut AsyncWindowContext,
+    ) -> Task<Option<String>>
+    + Send
+    + Sync
+    + 'static,
+) {
+    *vscode_input_prompt_handler().lock() = Some(Arc::new(handler));
+}
+
+fn vscode_input_prompt_handler()
+-> &'static parking_lot::Mutex<Option<Arc<VsCodeInputPromptHandler>>> {
+    static HANDLER: OnceLock<parking_lot::Mutex<Option<Arc<VsCodeInputPromptHandler>>>> =
+        OnceLock::new();
+    HANDLER.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+fn replace_vscode_input_in_task_template(task_template: &mut TaskTemplate, id: &str) {
+    let needle = format!("${{input:{id}}}");
+    let replacement = format!("${{ZED_CUSTOM_VSCODE_INPUT_{id}}}");
+    task_template.label = task_template.label.replace(&needle, &replacement);
+    task_template.command = task_template.command.replace(&needle, &replacement);
+    for arg in &mut task_template.args {
+        *arg = arg.replace(&needle, &replacement);
+    }
+    if let Some(cwd) = &mut task_template.cwd {
+        *cwd = cwd.replace(&needle, &replacement);
+    }
+    task_template.env = task_template
+        .env
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.replace(&needle, &replacement),
+                value.replace(&needle, &replacement),
+            )
+        })
+        .collect();
+}
 
 impl Workspace {
     pub fn schedule_task(
@@ -38,17 +93,63 @@ impl Workspace {
             }
         }
 
-        if let Some(spawn_in_terminal) =
-            task_to_resolve.resolve_task(&task_source_kind.to_id_base(), task_cx)
-        {
-            self.schedule_resolved_task(
-                task_source_kind,
-                spawn_in_terminal,
-                omit_history,
-                window,
-                cx,
-            );
+        if task_to_resolve.inputs.is_empty() {
+            if let Some(spawn_in_terminal) =
+                task_to_resolve.resolve_task(&task_source_kind.to_id_base(), task_cx)
+            {
+                self.schedule_resolved_task(
+                    task_source_kind,
+                    spawn_in_terminal,
+                    omit_history,
+                    window,
+                    cx,
+                );
+            }
+            return;
         }
+
+        let Some(prompt_handler) = vscode_input_prompt_handler().lock().clone() else {
+            log::warn!(
+                "Cannot schedule VS Code task with inputs because no prompt handler is installed"
+            );
+            return;
+        };
+
+        let mut task_context = task_cx.clone();
+        let mut task_to_resolve = task_to_resolve.clone();
+        let weak_workspace = self.weak_handle();
+        let task = cx.spawn_in(window, async move |workspace, cx| {
+            let inputs = task_to_resolve.inputs.clone();
+            for input in inputs {
+                let id = input.id().to_owned();
+                let Some(value) = prompt_handler(input, weak_workspace.clone(), cx).await else {
+                    return;
+                };
+                task_context.task_variables.insert(
+                    VariableName::Custom(Cow::Owned(format!("VSCODE_INPUT_{id}"))),
+                    value,
+                );
+                replace_vscode_input_in_task_template(&mut task_to_resolve, &id);
+            }
+
+            let Some(resolved_task) =
+                task_to_resolve.resolve_task(&task_source_kind.to_id_base(), &task_context)
+            else {
+                return;
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.schedule_resolved_task(
+                        task_source_kind,
+                        resolved_task,
+                        omit_history,
+                        window,
+                        cx,
+                    )
+                })
+                .ok();
+        });
+        self.scheduled_tasks.push(task);
     }
 
     pub fn schedule_resolved_task(
