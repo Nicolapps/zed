@@ -11,15 +11,20 @@ workspace = true
 [lib]
 path = "src/tasks_ui.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 collections.workspace = true
 editor.workspace = true
 file_icons.workspace = true
+futures.workspace = true
 fuzzy.workspace = true
 itertools.workspace = true
 gpui.workspace = true
 menu.workspace = true
+parking_lot.workspace = true
 picker.workspace = true
 project.workspace = true
 task.workspace = true

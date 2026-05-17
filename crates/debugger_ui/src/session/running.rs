@@ -48,8 +48,9 @@ use settings::Settings;
 use stack_frame_list::StackFrameList;
 use task::{
     BuildTaskDefinition, DebugScenario, SharedTaskContext, Shell, ShellBuilder, SpawnInTerminal,
-    TaskContext, ZedDebugConfig, substitute_variables_in_str,
+    TaskContext, VsCodeInputDefinition, ZedDebugConfig, substitute_variables_in_str,
 };
+use tasks_ui::{prompt_pick, prompt_text_input};
 use terminal_view::TerminalView;
 use ui::{
     FluentBuilder, IntoElement, Render, StatefulInteractiveElement, Tab, Tooltip, VisibleOnHover,
@@ -704,6 +705,31 @@ impl RunningState {
         }
     }
 
+    pub(crate) fn substitute_literal_in_config(
+        config: &mut serde_json::Value,
+        needle: &str,
+        replacement: &str,
+    ) {
+        match config {
+            serde_json::Value::Object(obj) => {
+                obj.values_mut().for_each(|value| {
+                    Self::substitute_literal_in_config(value, needle, replacement);
+                });
+            }
+            serde_json::Value::Array(array) => {
+                array.iter_mut().for_each(|value| {
+                    Self::substitute_literal_in_config(value, needle, replacement);
+                });
+            }
+            serde_json::Value::String(string) => {
+                if string.contains(needle) {
+                    *string = string.replace(needle, replacement);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn substitute_process_id_in_config(config: &mut serde_json::Value, process_id: i32) {
         match config {
             serde_json::Value::Object(obj) => {
@@ -1021,13 +1047,52 @@ impl RunningState {
         cx.spawn_in(window, async move |this, cx| {
             let DebugScenario {
                 adapter,
-                label,
+                mut label,
                 build,
                 mut config,
                 tcp_connection,
+                inputs,
             } = scenario;
             Self::relativize_paths(None, &mut config, &task_context);
             Self::substitute_variables_in_config(&mut config, &task_context);
+
+            for input in inputs {
+                let id = input.id().to_owned();
+                let value = match input {
+                    VsCodeInputDefinition::PromptString {
+                        id,
+                        description,
+                        default,
+                        password,
+                    } => prompt_text_input(
+                        format!("Input: {id}").into(),
+                        description.unwrap_or_else(|| id.clone()).into(),
+                        default,
+                        password,
+                        weak_workspace.clone(),
+                        cx,
+                    )
+                    .await,
+                    VsCodeInputDefinition::PickString {
+                        id,
+                        description,
+                        default,
+                        options,
+                    } => prompt_pick(
+                        format!("Input: {id}").into(),
+                        description.unwrap_or_else(|| id.clone()).into(),
+                        default,
+                        options,
+                        weak_workspace.clone(),
+                        cx,
+                    )
+                    .await,
+                }
+                .with_context(|| format!("Input prompt for `{id}` cancelled"))?;
+                let needle = format!("${{input:{id}}}");
+                Self::substitute_literal_in_config(&mut config, &needle, &value);
+                label = label.replace(&needle, &value).into();
+            }
 
             if Self::contains_substring(&config, PROCESS_ID_PLACEHOLDER.as_str()) || label.as_ref().contains(PROCESS_ID_PLACEHOLDER.as_str()) {
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<i32>>();
@@ -1987,6 +2052,28 @@ mod tests {
     use project::{FakeFs, Project};
     use serde_json::json;
     use util::path;
+
+    #[test]
+    fn test_substitute_literal_in_config() {
+        let mut config = json!({
+            "a": "x${input:y}z${input:y}",
+            "b": ["${input:y}"],
+            "c": { "d": "${input:other}" },
+            "e": 42,
+        });
+
+        RunningState::substitute_literal_in_config(&mut config, "${input:y}", "REPLACED");
+
+        assert_eq!(
+            config,
+            json!({
+                "a": "xREPLACEDzREPLACED",
+                "b": ["REPLACED"],
+                "c": { "d": "${input:other}" },
+                "e": 42,
+            })
+        );
+    }
 
     #[gpui::test]
     async fn stale_subview_host_during_tab_drop_does_not_read_updating_source_pane(

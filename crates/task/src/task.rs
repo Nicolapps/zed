@@ -7,6 +7,7 @@ pub mod static_source;
 mod task_template;
 mod vscode_debug_format;
 mod vscode_format;
+mod vscode_inputs;
 
 use anyhow::Context as _;
 use collections::{HashMap, HashSet, hash_map};
@@ -30,6 +31,7 @@ pub use util::shell::{Shell, ShellKind};
 pub use util::shell_builder::ShellBuilder;
 pub use vscode_debug_format::VsCodeDebugTaskFile;
 pub use vscode_format::VsCodeTaskFile;
+pub use vscode_inputs::{PickStringOption, VsCodeInputDefinition};
 pub use zed_actions::RevealTarget;
 
 /// Task identifier, unique within the application.
@@ -474,5 +476,18 @@ impl EnvVariableReplacer {
             None
         })
         .into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_env_variable_replacer_preserves_input_placeholder() {
+        assert_eq!(
+            EnvVariableReplacer::new(Default::default()).replace("${input:foo}"),
+            "${input:foo}"
+        );
     }
 }

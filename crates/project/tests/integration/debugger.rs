@@ -243,6 +243,7 @@ mod python_locator {
                 "module": "$ZED_CUSTOM_PYTHON_MODULE_NAME",
             }),
             tcp_connection: None,
+            inputs: Vec::new(),
         };
 
         assert_eq!(

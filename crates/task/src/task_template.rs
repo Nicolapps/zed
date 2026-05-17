@@ -10,7 +10,8 @@ use util::{ResultExt, truncate_and_remove_front};
 
 use crate::{
     AttachRequest, ResolvedTask, RevealTarget, Shell, SpawnInTerminal, TaskContext, TaskId,
-    VariableName, ZED_VARIABLE_NAME_PREFIX, serde_helpers::non_empty_string_vec,
+    VariableName, VsCodeInputDefinition, ZED_VARIABLE_NAME_PREFIX,
+    serde_helpers::non_empty_string_vec,
 };
 
 /// A template definition of a Zed task to run.
@@ -78,6 +79,9 @@ pub struct TaskTemplate {
     /// Hooks that this task runs when emitted.
     #[serde(default)]
     pub hooks: HashSet<TaskHook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub inputs: Vec<VsCodeInputDefinition>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Clone, Debug)]
@@ -516,7 +520,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use crate::{TaskVariables, VariableName};
+    use crate::{TaskVariables, VariableName, VsCodeInputDefinition};
 
     use super::*;
 
@@ -1150,5 +1154,39 @@ mod tests {
                 VariableName::GitRepositoryPath,
             ],
         );
+    }
+
+    #[test]
+    fn test_task_template_serde_roundtrip_with_inputs() {
+        let template = TaskTemplate {
+            label: "test".to_string(),
+            command: "echo".to_string(),
+            inputs: vec![VsCodeInputDefinition::PromptString {
+                id: "message".to_string(),
+                description: Some("Message".to_string()),
+                default: Some("hello".to_string()),
+                password: false,
+            }],
+            ..TaskTemplate::default()
+        };
+
+        let serialized = serde_json::to_string(&template).unwrap();
+        let deserialized: TaskTemplate = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, template);
+    }
+
+    #[test]
+    fn test_resolve_task_preserves_input_placeholder() {
+        let task = TaskTemplate {
+            label: "test".to_string(),
+            command: "echo".to_string(),
+            args: vec!["${input:x}".to_string()],
+            ..TaskTemplate::default()
+        };
+
+        let resolved = task
+            .resolve_task(TEST_ID_BASE, &TaskContext::default())
+            .unwrap();
+        assert_eq!(resolved.resolved.args, vec!["${input:x}".to_string()]);
     }
 }

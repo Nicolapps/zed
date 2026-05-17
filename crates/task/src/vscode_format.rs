@@ -3,7 +3,10 @@ use collections::HashMap;
 use serde::Deserialize;
 use util::ResultExt;
 
-use crate::{EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName};
+use crate::{
+    EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName,
+    vscode_inputs::{RawInput, definitions_referenced_by, referenced_input_ids},
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +92,7 @@ impl VsCodeTaskDefinition {
     fn into_zed_format(
         self,
         replacer: &EnvVariableReplacer,
+        inputs: &[crate::VsCodeInputDefinition],
     ) -> anyhow::Result<Option<TaskTemplate>> {
         if self.other_attributes.contains_key("dependsOn") {
             log::warn!(
@@ -123,6 +127,16 @@ impl VsCodeTaskDefinition {
             template.cwd = options.cwd.map(|cwd| replacer.replace(&cwd));
             template.env = options.env;
         }
+        let mut references = serde_json::Map::new();
+        references.insert("label".to_string(), template.label.clone().into());
+        references.insert("command".to_string(), template.command.clone().into());
+        references.insert("args".to_string(), serde_json::to_value(&template.args)?);
+        references.insert("env".to_string(), serde_json::to_value(&template.env)?);
+        if let Some(cwd) = &template.cwd {
+            references.insert("cwd".to_string(), cwd.clone().into());
+        }
+        let referenced_ids = referenced_input_ids(&serde_json::Value::Object(references));
+        template.inputs = definitions_referenced_by(inputs, &referenced_ids);
         Ok(Some(template))
     }
 }
@@ -131,6 +145,8 @@ impl VsCodeTaskDefinition {
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct VsCodeTaskFile {
     tasks: Vec<VsCodeTaskDefinition>,
+    #[serde(default)]
+    inputs: Vec<RawInput>,
 }
 
 impl TryFrom<VsCodeTaskFile> for TaskTemplates {
@@ -149,12 +165,17 @@ impl TryFrom<VsCodeTaskFile> for TaskTemplates {
                 VariableName::SelectedText.to_string(),
             ),
         ]));
+        let inputs = value
+            .inputs
+            .into_iter()
+            .filter_map(RawInput::into_definition)
+            .collect::<Vec<_>>();
         let templates = value
             .tasks
             .into_iter()
             .filter_map(|vscode_definition| {
                 vscode_definition
-                    .into_zed_format(&replacer)
+                    .into_zed_format(&replacer, &inputs)
                     .log_err()
                     .flatten()
             })
@@ -168,7 +189,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::{
-        TaskTemplate, TaskTemplates, VsCodeTaskFile,
+        PickStringOption, TaskTemplate, TaskTemplates, VsCodeInputDefinition, VsCodeTaskFile,
         vscode_format::{Command, VsCodeTaskDefinition},
     };
 
@@ -401,6 +422,93 @@ mod tests {
         ];
         let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
         assert_eq!(tasks.0, expected);
+    }
+
+    #[test]
+    fn test_inputs_parsed_and_attached() {
+        let raw = r#"
+            {
+                "version": "2.0.0",
+                "tasks": [
+                    {
+                        "label": "deploy ${input:target}",
+                        "type": "shell",
+                        "command": "deploy",
+                        "args": ["${input:target}", "${input:cmdId}"]
+                    }
+                ],
+                "inputs": [
+                    { "id": "target", "type": "pickString", "options": ["dev", {"label": "Production", "value": "prod"}] },
+                    { "id": "cmdId", "type": "command", "command": "extension.command" }
+                ]
+            }
+        "#;
+
+        let vscode_definitions: VsCodeTaskFile = serde_json_lenient::from_str(raw).unwrap();
+        let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
+        assert_eq!(
+            tasks.0[0].inputs,
+            vec![VsCodeInputDefinition::PickString {
+                id: "target".to_string(),
+                description: None,
+                default: None,
+                options: vec![
+                    PickStringOption::Plain("dev".to_string()),
+                    PickStringOption::Labeled {
+                        label: "Production".to_string(),
+                        value: "prod".to_string(),
+                    }
+                ],
+            }]
+        );
+        assert_eq!(tasks.0[0].args[1], "${input:cmdId}");
+    }
+
+    #[test]
+    fn test_inputs_referenced_in_env_value() {
+        let raw = r#"
+            {
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "deploy",
+                    "type": "shell",
+                    "command": "deploy",
+                    "options": {
+                        "env": { "TOKEN": "${input:secret}" }
+                    }
+                }],
+                "inputs": [
+                    { "id": "secret", "type": "promptString", "password": true }
+                ]
+            }
+        "#;
+
+        let vscode_definitions: VsCodeTaskFile = serde_json_lenient::from_str(raw).unwrap();
+        let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
+        assert_eq!(tasks.0[0].inputs.len(), 1);
+        assert_eq!(tasks.0[0].inputs[0].id(), "secret");
+    }
+
+    #[test]
+    fn test_inputs_with_dependson_skipped() {
+        let raw = r#"
+            {
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "deploy",
+                    "dependsOn": ["build"],
+                    "type": "shell",
+                    "command": "${input:x}"
+                }],
+                "inputs": [
+                    { "id": "x", "type": "promptString" }
+                ]
+            }
+        "#;
+
+        let vscode_definitions: VsCodeTaskFile = serde_json_lenient::from_str(raw).unwrap();
+        let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
+        assert!(tasks.0.is_empty());
     }
 
     #[test]

@@ -476,6 +476,7 @@ impl DebugAdapter for PythonDebugAdapter {
             config: args,
             build: None,
             tcp_connection: None,
+            inputs: Vec::new(),
         })
     }
 

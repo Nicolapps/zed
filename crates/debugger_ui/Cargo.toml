@@ -20,6 +20,7 @@ test-support = [
     "editor/test-support",
     "gpui/test-support",
     "project/test-support",
+    "tasks_ui/test-support",
     "util/test-support",
     "workspace/test-support",
     "unindent",

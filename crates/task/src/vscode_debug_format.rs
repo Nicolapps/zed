@@ -4,6 +4,7 @@ use util::ResultExt as _;
 
 use crate::{
     DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate, VariableName,
+    vscode_inputs::{RawInput, definitions_referenced_by, referenced_input_ids},
 };
 
 // TODO support preLaunchTask linkage with other tasks
@@ -19,7 +20,11 @@ struct VsCodeDebugTaskDefinition {
 }
 
 impl VsCodeDebugTaskDefinition {
-    fn try_to_zed(mut self, replacer: &EnvVariableReplacer) -> anyhow::Result<DebugScenario> {
+    fn try_to_zed(
+        mut self,
+        replacer: &EnvVariableReplacer,
+        inputs: &[crate::VsCodeInputDefinition],
+    ) -> anyhow::Result<DebugScenario> {
         let label = replacer.replace(&self.name);
         let mut config = replacer.replace_value(self.other_attributes);
         let adapter = task_type_to_adapter_name(&self.r#type);
@@ -31,6 +36,10 @@ impl VsCodeDebugTaskDefinition {
                 config.insert("port".to_owned(), port.into());
             }
         }
+        let mut referenced_ids = referenced_input_ids(&config);
+        referenced_ids.extend(referenced_input_ids(&serde_json::Value::String(
+            label.clone(),
+        )));
         let definition = DebugScenario {
             label: label.into(),
             build: None,
@@ -41,6 +50,7 @@ impl VsCodeDebugTaskDefinition {
                 timeout: None,
             }),
             config,
+            inputs: definitions_referenced_by(inputs, &referenced_ids),
         };
         Ok(definition)
     }
@@ -52,6 +62,8 @@ pub struct VsCodeDebugTaskFile {
     #[serde(default)]
     version: Option<String>,
     configurations: Vec<VsCodeDebugTaskDefinition>,
+    #[serde(default)]
+    inputs: Vec<RawInput>,
 }
 
 impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
@@ -73,10 +85,15 @@ impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
             "pickMyProcess".to_owned(),
             VariableName::PickProcessId.to_string(),
         )]);
+        let inputs = file
+            .inputs
+            .into_iter()
+            .filter_map(RawInput::into_definition)
+            .collect::<Vec<_>>();
         let templates = file
             .configurations
             .into_iter()
-            .filter_map(|config| config.try_to_zed(&replacer).log_err())
+            .filter_map(|config| config.try_to_zed(&replacer, &inputs).log_err())
             .collect::<Vec<_>>();
         Ok(DebugTaskFile(templates))
     }
@@ -152,7 +169,8 @@ mod tests {
                     "port": 17,
                 }),
                 tcp_connection: None,
-                build: None
+                build: None,
+                inputs: Vec::new(),
             }])
         );
     }
@@ -187,8 +205,74 @@ mod tests {
                     "processId": expected_placeholder,
                 }),
                 tcp_connection: None,
-                build: None
+                build: None,
+                inputs: Vec::new(),
             }])
+        );
+    }
+
+    #[test]
+    fn test_inputs_parsed_and_attached() {
+        let raw = r#"
+            {
+                "version": "0.2.0",
+                "configurations": [{
+                    "name": "Run ${input:env}",
+                    "request": "launch",
+                    "type": "node",
+                    "program": "${input:script}",
+                    "args": ["${input:cmdId}"]
+                }],
+                "inputs": [
+                    { "id": "script", "type": "promptString", "default": "index.js" },
+                    { "id": "env", "type": "pickString", "options": ["dev", {"label": "Production", "value": "prod"}] },
+                    { "id": "cmdId", "type": "command", "command": "extension.command" }
+                ]
+            }
+        "#;
+        let parsed: VsCodeDebugTaskFile =
+            serde_json_lenient::from_str(raw).expect("deserializing launch.json");
+        let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
+        let scenario = &zed.0[0];
+        assert_eq!(scenario.inputs.len(), 2);
+        assert_eq!(scenario.inputs[0].id(), "script");
+        assert_eq!(scenario.inputs[1].id(), "env");
+        assert_eq!(scenario.config["args"][0], "${input:cmdId}");
+    }
+
+    #[test]
+    fn test_inputs_distributed_per_configuration() {
+        let raw = r#"
+            {
+                "version": "0.2.0",
+                "configurations": [
+                    { "name": "A", "request": "launch", "type": "node", "program": "${input:a}" },
+                    { "name": "B", "request": "launch", "type": "node", "program": "${input:b}" }
+                ],
+                "inputs": [
+                    { "id": "a", "type": "promptString" },
+                    { "id": "b", "type": "promptString" },
+                    { "id": "c", "type": "promptString" }
+                ]
+            }
+        "#;
+        let parsed: VsCodeDebugTaskFile = serde_json_lenient::from_str(raw).unwrap();
+        let zed = DebugTaskFile::try_from(parsed).unwrap();
+        assert_eq!(
+            zed.0[0]
+                .inputs
+                .iter()
+                .map(|input| input.id())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        assert_eq!(
+            zed.0[1]
+                .inputs
+                .iter()
+                .map(|input| input.id())
+                .collect::<Vec<_>>(),
+            vec!["b"]
         );
     }
 }
